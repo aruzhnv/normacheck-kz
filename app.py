@@ -314,17 +314,36 @@ with tab_check:
             c.metric("Уточнить", s["warning"])
             d.metric("Соответствует", s["ok"])
             order = {VIOLATION: 0, "warning": 1, OK: 2}
-            for f in sorted(findings, key=lambda x: order[x.status]):
-                icon = {"violation": "🔴", "warning": "🟡", "ok": "🟢"}[f.status]
-                refs = "; ".join(n.ref for n in retriever.by_ids(f.norm_ids))
-                with st.expander(f"{icon} {f.title} — факт: {f.actual}, норма: {f.required}",
-                                 expanded=f.status == VIOLATION):
-                    st.write(f.message)
-                    if f.advice:
-                        st.markdown(f"**Как исправить:** {f.advice}")
-                    st.caption(f"Основание: {refs}")
-                    for n in retriever.by_ids(f.norm_ids):
+            sorted_findings = sorted(findings, key=lambda x: order[x.status])
+            priority_findings = [x for x in sorted_findings if x.status == VIOLATION]
+            other_findings = [x for x in sorted_findings if x.status != VIOLATION]
+
+            def render_finding_card(item, expanded: bool = False):
+                icon = {"violation": "🔴", "warning": "🟡", "ok": "🟢"}[item.status]
+                refs = "; ".join(n.ref for n in retriever.by_ids(item.norm_ids)) or "—"
+                with st.expander(
+                    f"{icon} {item.title} — факт: {item.actual} | норма: {item.required} | {refs}",
+                    expanded=expanded,
+                ):
+                    c1, c2, c3 = st.columns(3)
+                    c1.markdown(f"**Фактическое значение:**\n\n`{item.actual}`")
+                    c2.markdown(f"**Требование:**\n\n`{item.required}`")
+                    c3.markdown(f"**Нормативное основание:**\n\n`{refs}`")
+                    st.write(item.message)
+                    if item.advice:
+                        st.markdown(f"**Как исправить:** {item.advice}")
+                    for n in retriever.by_ids(item.norm_ids):
                         st.caption(f"«{n.text}»" + ("" if n.verified else " — ⚠️ требует сверки с актуальной редакцией"))
+
+            if priority_findings:
+                st.markdown("#### 🚨 Приоритетные замечания (нарушения)")
+                for f in priority_findings:
+                    render_finding_card(f, expanded=True)
+
+            if other_findings:
+                st.markdown("#### Остальные пункты проверки")
+                for f in other_findings:
+                    render_finding_card(f, expanded=False)
             st.markdown("### Заключение ИИ-ассистента")
             st.markdown(ss["conclusion"])
             if ss.get("conclusion_note"):
