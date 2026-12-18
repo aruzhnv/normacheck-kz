@@ -13,19 +13,20 @@ import streamlit as st
 import altair as alt
 
 from normacheck.assistant import answer_question, explain_findings, suggest_missing_checks
-from normacheck.extractor import extract_params, read_file
+from normacheck.extractor import extract_from_drawing, extract_params, merge_params, prepare_drawing, read_file
 from normacheck.db import Database, compliance_score
 from normacheck.kb import DEFAULT_KB_PATH, KnowledgeBase
 from normacheck.llm import LLM, LLMConfig
 from normacheck.report import build_docx, build_markdown
 from normacheck.retriever import NormRetriever
-from normacheck import i18n, ui
+from normacheck import i18n, ui, whatif
 from normacheck.visual import ICON, building_svg, gauge_svg, group_by_zone
 from normacheck.rules import (OK, ROOM_TYPES, SUBREGIONS, VIOLATION, ProjectParams, Room, check_project,
                               summarize)
 
 ROOT = Path(__file__).parent
 EXAMPLE = ROOT / "data" / "examples" / "poyasnitelnaya_zapiska.txt"
+PLAN_EXAMPLE = ROOT / "data" / "examples" / "plan_example.png"
 
 KZ_TZ = timezone(timedelta(hours=5))  # единое время Казахстана, UTC+5
 
@@ -177,48 +178,201 @@ with st.sidebar:
 def page_doc():
     st.subheader(_("Разбор пояснительной записки"))
     st.write(_("DOC_INTRO"))
+    t_note, t_draw = st.tabs([_("📄 Пояснительная записка"), _("📐 Чертёж (фото / PDF)")])
+    with t_note:
+        c1, c2 = st.columns([2, 1])
+        with c1:
+            up = st.file_uploader(_("Файл записки"), type=["pdf", "docx", "txt"])
+            st.caption(_("FILE_NOTE"))
+        with c2:
+            st.write("")
+            st.write("")
+            if st.button(_("Подставить учебный пример"), width="stretch"):
+                ss["doc_text"] = EXAMPLE.read_text(encoding="utf-8")
+        if up is not None and ss.get("uploaded_name") != up.name:
+            try:
+                ss["doc_text"] = read_file(up.name, up.getvalue())
+                ss["uploaded_name"] = up.name
+            except Exception as e:
+                st.error(_("Не удалось прочитать файл: {e}", e=e))
+        if "doc_text" not in ss and ss.get("doc_text_keep"):  # текст сохраняется при переходе между разделами
+            ss["doc_text"] = ss["doc_text_keep"]
+        text = st.text_area(_("Текст записки"), key="doc_text", height=260,
+                            placeholder=_("Например: «Ширина внеквартирного коридора — 1,3 м, уклон пандуса — 10 %…»"))
+        ss["doc_text_keep"] = text
+        if st.button(_("🔍 Извлечь параметры"), type="primary", disabled=not (text or "").strip()):
+            with st.spinner(_("Читаю записку…")):
+                params, how = extract_params(text, llm)
+            ss["params"] = params
+            ss["findings"] = None
+            ss["conclusion"] = ""
+            ss["form_version"] = ss.get("form_version", 0) + 1
+            st.success((f"{how}. " if L() == "ru" else "") + _("Найдено показателей: {n}.", n=params.filled_count()))
+            st.page_link(PAGES["page_check"], label=_("Перейти к проверке проекта →"), icon="📐")
+        if ss["params"].filled_count() and text:
+            d = {k: v for k, v in ss["params"].to_dict().items() if v not in (None, [], "") and k != "rooms"}
+            with st.expander(_("Что извлечено"), expanded=True):
+                st.json(d)
+                if ss["params"].rooms:
+                    st.dataframe(pd.DataFrame([r.__dict__ for r in ss["params"].rooms]), hide_index=True)
+            if st.button(_("💡 Что ещё стоит проверить (ИИ)")):
+                with st.spinner(_("Сопоставляю описание с базой норм…")):
+                    ans = suggest_missing_checks(text, retriever, llm, lang=L())
+                st.markdown(ans.text)
+                if ans.note:
+                    st.info(ans.note)
+                show_sources(kb, ans.sources)
+    with t_draw:
+        render_drawing()
+
+def render_drawing() -> None:
+    """Чертёж → ИИ-зрение → параметры проекта."""
+    st.caption(_("DRAW_INTRO"))
     c1, c2 = st.columns([2, 1])
     with c1:
-        up = st.file_uploader(_("Файл записки"), type=["pdf", "docx", "txt"])
-        st.caption(_("FILE_NOTE"))
+        up = st.file_uploader(_("Фото, скан или PDF чертежа"), type=["png", "jpg", "jpeg", "webp", "pdf"],
+                              key="drawing_up")
     with c2:
         st.write("")
         st.write("")
-        if st.button(_("Подставить учебный пример"), width="stretch"):
-            ss["doc_text"] = EXAMPLE.read_text(encoding="utf-8")
-    if up is not None and ss.get("uploaded_name") != up.name:
+        if st.button(_("Загрузить пример чертежа"), width="stretch"):
+            ss["drawing"] = ("plan_example.png", PLAN_EXAMPLE.read_bytes())
+            ss.pop("drawing_result", None)
+    if up is not None and (ss.get("drawing") or ("",))[0] != up.name:
+        ss["drawing"] = (up.name, up.getvalue())
+        ss.pop("drawing_result", None)
+    if not ss.get("drawing"):
+        return
+    name, data = ss["drawing"]
+    try:
+        image, mime = prepare_drawing(name, data)
+    except Exception as e:
+        st.error(_("Не удалось прочитать файл: {e}", e=e))
+        return
+    left, right = st.columns([1.4, 1], gap="large")
+    left.image(image, caption=name, width="stretch")
+    with right:
+        if not llm.available:
+            st.warning(_("Для чтения чертежей нужна модель ИИ с поддержкой изображений (например, Gemini)."))
+        elif st.button(_("🤖 Распознать чертёж"), type="primary", width="stretch"):
+            with st.spinner(_("ИИ рассматривает чертёж…")):
+                try:
+                    params, seen = extract_from_drawing(image, mime, llm, lang=L())
+                except Exception as e:
+                    st.error(_("Не получилось распознать чертёж: {e}", e=e))
+                    params = None
+            if params is not None:
+                base = ss["params"]
+                merged, added = (params, params.filled_count()) if not base.filled_count() else merge_params(base, params)
+                ss["params"], ss["findings"], ss["conclusion"] = merged, None, ""
+                ss["form_version"] = ss.get("form_version", 0) + 1
+                ss["drawing_result"] = {"seen": seen, "found": params.filled_count(), "added": added,
+                                        "data": {k: v for k, v in params.to_dict().items()
+                                                 if v not in (None, [], "") and k not in ("rooms", "building_type")},
+                                        "rooms": [r.__dict__ for r in params.rooms]}
+        res = ss.get("drawing_result")
+        if res:
+            if res["seen"]:
+                st.info("🤖 " + res["seen"])
+            st.success(_("С чертежа прочитано показателей: {n}. Добавлено в проект: {a}.",
+                         n=res["found"], a=res["added"]))
+            st.page_link(PAGES["page_check"], label=_("Перейти к проверке проекта →"), icon="📐")
+            with st.expander(_("Что ИИ увидел на чертеже"), expanded=True):
+                st.json(res["data"])
+                if res["rooms"]:
+                    st.dataframe(pd.DataFrame(res["rooms"]), hide_index=True)
+
+
+# ---------------------------------------------------------------- «Что если»
+def save_and_explain(params: ProjectParams, findings: list) -> None:
+    """Сохранить проверку: заключение ИИ, запись в базу, сравнение с прошлой версией."""
+    ss["params"], ss["findings"] = params, findings
+    with st.spinner(_("ИИ готовит заключение…")):
+        concl = explain_findings(params, findings, retriever, llm, lang=L())
+    ss["conclusion"], ss["conclusion_note"] = concl.text, concl.note
+    if db and findings:
         try:
-            ss["doc_text"] = read_file(up.name, up.getvalue())
-            ss["uploaded_name"] = up.name
+            prev = db.checks_of(params.name or "Проект")
+            ss["check_id"] = db.save_check(params, findings, concl.text)
+            ss["prev_check_id"] = prev[-1]["id"] if prev else None
         except Exception as e:
-            st.error(_("Не удалось прочитать файл: {e}", e=e))
-    if "doc_text" not in ss and ss.get("doc_text_keep"):  # текст сохраняется при переходе между разделами
-        ss["doc_text"] = ss["doc_text_keep"]
-    text = st.text_area(_("Текст записки"), key="doc_text", height=260,
-                        placeholder=_("Например: «Ширина внеквартирного коридора — 1,3 м, уклон пандуса — 10 %…»"))
-    ss["doc_text_keep"] = text
-    if st.button(_("🔍 Извлечь параметры"), type="primary", disabled=not (text or "").strip()):
-        with st.spinner(_("Читаю записку…")):
-            params, how = extract_params(text, llm)
-        ss["params"] = params
-        ss["findings"] = None
-        ss["conclusion"] = ""
-        ss["form_version"] = ss.get("form_version", 0) + 1
-        st.success((f"{how}. " if L() == "ru" else "") + _("Найдено показателей: {n}.", n=params.filled_count()))
-        st.page_link(PAGES["page_check"], label=_("Перейти к проверке проекта →"), icon="📐")
-    if ss["params"].filled_count() and text:
-        d = {k: v for k, v in ss["params"].to_dict().items() if v not in (None, [], "") and k != "rooms"}
-        with st.expander(_("Что извлечено"), expanded=True):
-            st.json(d)
-            if ss["params"].rooms:
-                st.dataframe(pd.DataFrame([r.__dict__ for r in ss["params"].rooms]), hide_index=True)
-        if st.button(_("💡 Что ещё стоит проверить (ИИ)")):
-            with st.spinner(_("Сопоставляю описание с базой норм…")):
-                ans = suggest_missing_checks(text, retriever, llm, lang=L())
-            st.markdown(ans.text)
-            if ans.note:
-                st.info(ans.note)
-            show_sources(kb, ans.sources)
+            st.warning(_("Проверка выполнена, но не сохранилась в базе: {e}", e=e))
+
+
+def render_whatif(p: ProjectParams, findings: list, s: dict, score: float) -> None:
+    knobs = whatif.knobs_for(p, findings)
+    if not knobs:
+        return
+    seq = f'{ss.get("check_seq", 0)}_{ss.get("form_version", 0)}_{L()}'
+    wkey = {key: f"wi_{key}_{seq}" for key, _k, _f in knobs}
+    # значения ползунков с прошлого нажатия уже лежат в session_state — считаем результат до отрисовки
+    changes = {}
+    for key, k, _f in knobs:
+        cur = whatif.current(p, key)
+        val = ss.get(wkey[key], cur)
+        if k.kind == "bool":
+            cur = bool(cur)
+        if val != cur:
+            changes[key] = val
+    q, new_f = whatif.simulate(p, changes)
+    s2 = summarize(new_f)
+    score2 = compliance_score(s2["total"], s2["violation"], s2["warning"])
+    status_now = {}
+    for f in new_f:
+        status_now.setdefault(f.rule_id, set()).add(f.status)
+    lg = L()
+
+    st.markdown("#### " + _("🎛 Режим «Что если»"))
+    st.caption(_("WHATIF_INTRO"))
+    left, right = st.columns([1.25, 1], gap="large")
+    with left:
+        for key, k, f in knobs:
+            cur = whatif.current(p, key)
+            if key.startswith("room:"):
+                label = _("Площадь, м²") + " — " + i18n.room(whatif.room_label(p, int(key.split(":")[1])), lg)
+            else:
+                label = _(k.label)
+            with st.container(key=f"nc_knob_{key.replace(':', '_')}"):
+                if k.kind == "bool":
+                    st.toggle(label, value=bool(cur), key=wkey[key])
+                elif k.kind == "int":
+                    c = int(cur or 0)
+                    st.slider(label, min(int(k.lo), c), max(int(k.hi), c), c, step=int(k.step), key=wkey[key])
+                else:
+                    c = float(cur or 0)
+                    fmt = "%.3f" if k.step < 0.01 else ("%.2f" if k.step < 0.1 else "%.1f")
+                    st.slider(label, min(float(k.lo), c), max(float(k.hi), c), c, step=float(k.step),
+                              format=fmt, key=wkey[key])
+                if f.rule_id.startswith("ROOM-"):
+                    sts = {x.status for x in new_f if x.title == f.title}
+                else:
+                    sts = status_now.get(f.rule_id, set())
+                ok_now = bool(sts) and not (sts & {VIOLATION, "warning"})
+                mark = "✅" if ok_now else ("🟡" if "warning" in sts and VIOLATION not in sts else "🔴")
+                st.caption(f"{mark} {_('норма')}: {i18n.value(f.required, lg)}")
+    with right:
+        with st.container(key="nc_whatif_live"):
+            st.markdown(gauge_svg(score2, lg), unsafe_allow_html=True)
+            a, b = st.columns(2)
+            a.metric(_("Индекс соответствия"), f"{score2:.0f} %",
+                     delta=f"{score2 - score:+.0f} {_('п.п.')}" if changes else None)
+            b.metric(_("🔴 Нарушений"), s2["violation"],
+                     delta=(s2["violation"] - s["violation"]) if changes else None, delta_color="inverse")
+            st.markdown(building_svg(group_by_zone(new_f, lg), lg), unsafe_allow_html=True)
+            if changes:
+                fixed = Database.diff(findings, new_f)["fixed"]
+                if s2["violation"] == 0:
+                    st.success(_("🎉 Все нарушения устранены!"))
+                elif fixed:
+                    st.success(_("Будет исправлено: {n}", n=len(fixed)))
+                if st.button(_("Применить и сохранить как новую версию"), type="primary", width="stretch"):
+                    save_and_explain(q, new_f)
+                    ss["form_version"] = ss.get("form_version", 0) + 1
+                    ss["check_seq"] = ss.get("check_seq", 0) + 1
+                    st.rerun()
+            else:
+                st.info(_("Двигайте ползунки слева — индекс и схема здания пересчитаются сразу."))
+
 
 # ---------------------------------------------------------------- 2. Проверка
 def page_check():
@@ -356,6 +510,7 @@ def page_check():
             parking_mgn=int(pk_m) if pk_m is not None else None, parking_mgn_distance_m=pk_d,
             insolation_hours=ins, insolation_interrupted=ins_br, playground_insolation_hours=ins_pg, rooms=rooms)
         ss["findings"] = check_project(ss["params"])
+        ss["check_seq"] = ss.get("check_seq", 0) + 1  # сбрасывает ползунки «Что если»
         with st.spinner(_("ИИ готовит заключение…")):
             concl = explain_findings(ss["params"], ss["findings"], retriever, llm, lang=L())
         ss["conclusion"] = concl.text
@@ -408,6 +563,8 @@ def page_check():
                         if f.status != OK and f.advice:
                             line += f"  \n  ↳ *{_('Как исправить')}:* {i18n.advice(f.rule_id, f.advice, lg)}"
                         st.markdown(line)
+            render_whatif(ss["params"], findings, s, score)
+
             prev_id = ss.get("prev_check_id")
             prev = db.load_check(prev_id) if (db and prev_id) else None
             if prev:

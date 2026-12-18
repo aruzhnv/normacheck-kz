@@ -7,3 +7,4 @@ pypdf>=4.0
 sqlalchemy>=2.0
 psycopg2-binary>=2.9
 altair>=5.0
+pypdfium2>=4.0
