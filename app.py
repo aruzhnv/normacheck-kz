@@ -13,7 +13,7 @@ import streamlit as st
 import altair as alt
 
 from normacheck.assistant import answer_question, explain_findings, suggest_missing_checks
-from normacheck.extractor import extract_from_drawing, extract_params, merge_params, prepare_drawing, read_file
+from normacheck.extractor import extract_from_drawing, extract_params, extract_regex, merge_params, prepare_drawing, read_file
 from normacheck.db import Database, compliance_score
 from normacheck.kb import DEFAULT_KB_PATH, KnowledgeBase
 from normacheck.llm import LLM, LLMConfig
@@ -37,6 +37,7 @@ def plan_example() -> Path | None:
     pics = sorted(f for f in EXAMPLES_DIR.glob("*") if f.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp", ".pdf"})
     return pics[0] if pics else None
 
+DEMO_USER, DEMO_PASSWORD = "demo", "demo2026"
 KZ_TZ = timezone(timedelta(hours=5))  # единое время Казахстана, UTC+5
 
 
@@ -78,7 +79,25 @@ def _secrets() -> dict:
 def _connect_db() -> Database:
     db = Database.from_env(_secrets())
     db.seed_norms(DEFAULT_KB_PATH)
+    db.sync_norms(DEFAULT_KB_PATH)  # исправления в data/norms.json попадают в базу при следующем запуске
+    db.ensure_user(DEMO_USER, DEMO_PASSWORD, "Демо")  # готовый аккаунт для проверяющих
+    _seed_demo(db)
     return db
+
+
+def _seed_demo(db: Database) -> None:
+    """В пустой демо-кабинет кладём учебный проект в двух версиях, чтобы сразу был виден прогресс."""
+    try:
+        demo = db.login(DEMO_USER, DEMO_PASSWORD)
+        if not demo or db.user_stats(demo["id"])["checks"]:
+            return
+        v1 = extract_regex(EXAMPLE.read_text(encoding="utf-8"))
+        v2 = whatif.apply(v1, {"ramp_slope_percent": 5.0, "ramp_width_m": 1.2, "corridor_width_m": 1.6,
+                               "entrance_door_width_m": 1.2, "threshold_height_m": 0.014})
+        for params in (v1, v2):
+            db.save_check(params, check_project(params), user_id=demo["id"])
+    except Exception:
+        pass
 
 
 def get_db() -> Database | None:
@@ -150,6 +169,12 @@ ss.setdefault("findings", None)
 ss.setdefault("conclusion", "")
 ss.setdefault("chat", [])
 ss.setdefault("lang", i18n.DEFAULT)
+ss.setdefault("user", None)
+
+
+def UID() -> int | None:
+    """id вошедшего пользователя; None — гость."""
+    return ss["user"]["id"] if ss.get("user") else None
 
 # ---------------------------------------------------------------- боковая панель
 st.markdown(ui.CSS, unsafe_allow_html=True)
@@ -171,6 +196,11 @@ with st.sidebar:
         if ss.get("db_error"):
             st.caption(_("Причина: {e}", e=ss['db_error']))
     st.markdown(ui.status_line(True, _("Норм в базе: {n} (сверено {v})", n=len(kb), v=n_ver)), unsafe_allow_html=True)
+    if db:
+        if ss.get("user"):
+            st.markdown(ui.status_line(True, "👤 " + ss["user"]["display_name"]), unsafe_allow_html=True)
+        else:
+            st.markdown(ui.status_line(False, _("👤 Гость — вход необязателен")), unsafe_allow_html=True)
     if llm.available:
         if st.session_state.get("api_key") and st.button(_("Сменить ключ")):
             st.session_state["api_key"] = ""
@@ -305,8 +335,8 @@ def save_and_explain(params: ProjectParams, findings: list) -> None:
     ss["conclusion"], ss["conclusion_note"] = concl.text, concl.note
     if db and findings:
         try:
-            prev = db.checks_of(params.name or "Проект")
-            ss["check_id"] = db.save_check(params, findings, concl.text)
+            prev = db.checks_of(params.name or "Проект", UID())
+            ss["check_id"] = db.save_check(params, findings, concl.text, user_id=UID())
             ss["prev_check_id"] = prev[-1]["id"] if prev else None
         except Exception as e:
             st.warning(_("Проверка выполнена, но не сохранилась в базе: {e}", e=e))
@@ -530,8 +560,8 @@ def page_check():
         ss["conclusion_note"] = concl.note
         if db and ss["findings"]:
             try:
-                prev = db.checks_of(ss["params"].name or "Проект")
-                ss["check_id"] = db.save_check(ss["params"], ss["findings"], concl.text)
+                prev = db.checks_of(ss["params"].name or "Проект", UID())
+                ss["check_id"] = db.save_check(ss["params"], ss["findings"], concl.text, user_id=UID())
                 ss["prev_check_id"] = prev[-1]["id"] if prev else None
             except Exception as e:
                 st.warning(_("Проверка выполнена, но не сохранилась в базе: {e}", e=e))
@@ -692,7 +722,12 @@ def page_hist():
     else:
         st.subheader(_("Мой проект: было → стало"))
         st.caption(_("HIST_INTRO"))
-        projects = db.projects()
+        if ss.get("user"):
+            st.caption(_("Показаны только ваши проекты ({u}).", u=ss["user"]["display_name"]))
+        else:
+            st.info(_("Вы не вошли: показаны гостевые проверки, их видят все гости. Войдите, чтобы вести свои проекты."))
+            st.page_link(PAGES["page_account"], label=_("Войти или зарегистрироваться →"), icon="👤")
+        projects = db.projects(UID())
         if not projects:
             st.info(_("Пока нет сохранённых проверок. Выполните проверку в разделе «Проверка»."))
         else:
@@ -701,7 +736,7 @@ def page_hist():
             proj = st.selectbox(_("Проект"), names, index=names.index(cur),
                                 format_func=lambda n: _("{name} · проверок: {n}", name=n,
                                                         n=next(pr['n'] for pr in projects if pr['project'] == n)))
-            history = db.checks_of(proj)
+            history = db.checks_of(proj, UID())
             first, last = history[0], history[-1]
 
             a, b, c, d = st.columns(4)
@@ -794,6 +829,7 @@ def page_hist():
 def page_kb():
     st.subheader(_("База знаний"))
     st.write(_("KB_INTRO"))
+    st.info(_("KB_VERIFY_NOTE"))
     flt = st.text_input(_("Фильтр по тексту"), "")
     rows = [{"id": n.id, _("Документ"): n.doc, _("Пункт"): n.clause, _("Тема"): n.topic, _("Требование"): n.text,
              _("Статус"): _("сверено") if n.verified else _("требует сверки")} for n in kb.norms
@@ -831,6 +867,68 @@ def page_kb():
                             st.rerun()
                         except ValueError as e:
                             st.error(str(e))
+
+# ---------------------------------------------------------------- Вход и кабинет
+def page_account():
+    if not db:
+        st.warning(_("Вход недоступен: база данных не подключена."))
+        return
+    user = ss.get("user")
+    if user:
+        st.subheader(_("Личный кабинет"))
+        st.markdown(f"### 👤 {user['display_name']}")
+        st.caption(_("Логин: {u}", u=user["username"]))
+        us = db.user_stats(user["id"])
+        a, b, _blank = st.columns([1, 1, 2])
+        a.metric(_("Мои проекты"), us["projects"])
+        b.metric(_("Мои проверки"), us["checks"])
+        st.write(_("Все проверки, которые вы делаете после входа, сохраняются в ваш кабинет. "
+                   "Другие пользователи их не видят."))
+        a, b, _blank = st.columns([1.3, 1, 2])
+        with a:
+            st.page_link(PAGES["page_hist"], label=_("Открыть мою историю →"), icon="📈")
+        if b.button(_("Выйти"), width="stretch"):
+            ss["user"] = None
+            ss["prev_check_id"] = None
+            st.rerun()
+        return
+
+    st.subheader(_("Вход и регистрация"))
+    st.caption(_("Вход необязателен: проверять проекты можно и без него. С аккаунтом у вас будет своя история "
+                 "проектов, которую не видят другие."))
+    t_in, t_up = st.tabs([_("Вход"), _("Регистрация")])
+    with t_in:
+        with st.form("login_form"):
+            u = st.text_input(_("Логин"))
+            pw = st.text_input(_("Пароль"), type="password")
+            if st.form_submit_button(_("Войти"), type="primary"):
+                found = db.login(u, pw)
+                if found:
+                    ss["user"], ss["prev_check_id"] = found, None
+                    st.rerun()
+                else:
+                    st.error(_("Неверный логин или пароль."))
+        st.info(_("Демо-аккаунт для проверки: логин {u}, пароль {p}", u=DEMO_USER, p=DEMO_PASSWORD))
+    with t_up:
+        with st.form("signup_form"):
+            name = st.text_input(_("Имя (как к вам обращаться)"))
+            u = st.text_input(_("Логин"), help=_("3–32 символа: латинские буквы, цифры, точка, дефис, подчёркивание"))
+            pw = st.text_input(_("Пароль"), type="password", help=_("Не короче 6 символов"))
+            pw2 = st.text_input(_("Повторите пароль"), type="password")
+            if st.form_submit_button(_("Зарегистрироваться"), type="primary"):
+                if pw != pw2:
+                    st.error(_("Пароли не совпадают."))
+                else:
+                    try:
+                        ss["user"] = db.register(u, pw, name)
+                        ss["prev_check_id"] = None
+                        st.rerun()
+                    except ValueError as e:
+                        st.error({"bad_username": _("Логин: 3–32 символа, латинские буквы, цифры, точка, дефис, подчёркивание."),
+                                  "short_password": _("Пароль должен быть не короче 6 символов."),
+                                  "taken": _("Такой логин уже занят.")}.get(str(e), str(e)))
+        st.caption(_("Пароль хранится только в виде хеша (PBKDF2-SHA256), в открытом виде его не видит никто."))
+
 
 # ---------------------------------------------------------------- Главная
 FEATURES = [  # раздел, значок, заголовок, ключ описания
@@ -873,12 +971,14 @@ def page_home():
 
 PAGES = {
     "page_home": st.Page(page_home, title=_("Главная"), icon=":material/home:", url_path="home", default=True),
-    "page_doc": st.Page(page_doc, title=_("Разбор записки"), icon=":material/description:", url_path="zapiska"),
+    "page_doc": st.Page(page_doc, title=_("Записка"), icon=":material/description:", url_path="zapiska"),
     "page_check": st.Page(page_check, title=_("Проверка"), icon=":material/fact_check:", url_path="proverka"),
-    "page_qa": st.Page(page_qa, title=_("Вопросы по нормам"), icon=":material/forum:", url_path="voprosy"),
+    "page_qa": st.Page(page_qa, title=_("Вопросы"), icon=":material/forum:", url_path="voprosy"),
     "page_report": st.Page(page_report, title=_("Отчёт"), icon=":material/download:", url_path="otchet"),
     "page_hist": st.Page(page_hist, title=_("История"), icon=":material/monitoring:", url_path="istoriya"),
-    "page_kb": st.Page(page_kb, title=_("База норм"), icon=":material/menu_book:", url_path="normy"),
+    "page_kb": st.Page(page_kb, title=_("Нормы"), icon=":material/menu_book:", url_path="normy"),
+    "page_account": st.Page(page_account, title=(ss["user"]["display_name"] if ss.get("user") else _("Вход")),
+                            icon=":material/person:", url_path="vhod"),
 }
 st.navigation(list(PAGES.values()), position="top").run()
 
