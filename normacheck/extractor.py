@@ -173,3 +173,55 @@ def extract_params(text: str, llm: LLM) -> tuple[ProjectParams, str]:
         except LLMError as e:
             return extract_regex(text), f"{e}. Использован запасной разбор по шаблонам"
     return extract_regex(text), "Модель не подключена: использован разбор по шаблонам"
+
+
+def prepare_drawing(name: str, data: bytes, max_side: int = 2000) -> tuple[bytes, str]:
+    """Картинка для модели: PDF → первая страница в PNG; большие изображения уменьшаются."""
+    from PIL import Image
+
+    if name.lower().endswith(".pdf"):
+        import pypdfium2 as pdfium
+
+        pdf = pdfium.PdfDocument(data)
+        img = pdf[0].render(scale=2.5).to_pil()
+    else:
+        img = Image.open(io.BytesIO(data))
+    img = img.convert("RGB")
+    if max(img.size) > max_side:
+        img.thumbnail((max_side, max_side))
+    buf = io.BytesIO()
+    img.save(buf, format="PNG", optimize=True)
+    return buf.getvalue(), "image/png"
+
+
+def extract_from_drawing(image: bytes, mime: str, llm: LLM, lang: str = "ru") -> tuple[ProjectParams, str]:
+    """Параметры здания с чертежа (ИИ-зрение). Возвращает параметры и короткое описание увиденного."""
+    from .i18n import AI_LANG
+
+    data = llm.chat_image_json(prompts.DRAWING_SYSTEM.format(schema=prompts.EXTRACT_SCHEMA) + AI_LANG.get(lang, ""),
+                               "Извлеки параметры здания с этого чертежа.", image, mime)
+    seen = str(data.pop("_seen", "") or "")
+    return ProjectParams.from_dict(data), seen
+
+
+def merge_params(base: ProjectParams, extra: ProjectParams) -> tuple[ProjectParams, int]:
+    """Дополнить проект данными с чертежа: заполняются только пустые поля, помещения — если их ещё нет."""
+    import copy
+    from dataclasses import fields as dc_fields
+
+    out = copy.deepcopy(base)
+    added = 0
+    for f in dc_fields(out):
+        if f.name in {"rooms", "building_type"}:
+            continue
+        if f.name == "name":
+            if (out.name or "Проект") == "Проект" and extra.name and extra.name != "Проект":
+                out.name = extra.name
+            continue
+        if getattr(out, f.name) is None and getattr(extra, f.name) is not None:
+            setattr(out, f.name, getattr(extra, f.name))
+            added += 1
+    if not out.rooms and extra.rooms:
+        out.rooms = [r for r in extra.rooms if r.area_m2]
+        added += len(out.rooms)
+    return out, added

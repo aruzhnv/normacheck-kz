@@ -80,6 +80,28 @@ class LLM:
             raise LLMError(f"Ошибка обращения к модели: {e}") from e
         return (resp.choices[0].message.content or "").strip()
 
+    def chat_image_json(self, system: str, text: str, image: bytes, mime: str = "image/png",
+                        max_tokens: int = 8000) -> dict:
+        """Запрос с изображением (чертёж). Нужна модель с поддержкой картинок, например Gemini."""
+        import base64
+
+        if not self.available:
+            raise LLMError("API-ключ модели не задан (LLM_API_KEY)")
+        url = f"data:{mime};base64," + base64.b64encode(image).decode("ascii")
+        try:
+            resp = self._client.chat.completions.create(
+                model=self.config.model,
+                temperature=0.0,
+                max_tokens=max_tokens,
+                response_format={"type": "json_object"},
+                messages=[{"role": "system", "content": system},
+                          {"role": "user", "content": [{"type": "text", "text": text},
+                                                       {"type": "image_url", "image_url": {"url": url}}]}],
+            )
+        except Exception as e:
+            raise LLMError(f"Ошибка обращения к модели: {e}") from e
+        return parse_json((resp.choices[0].message.content or "").strip())
+
     def chat_json(self, system: str, user: str, max_tokens: int = 8000) -> dict:
         text = self.chat(system, user, json_mode=True, max_tokens=max_tokens)
         return parse_json(text)

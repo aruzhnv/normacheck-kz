@@ -74,6 +74,11 @@ CSS = """
 header[data-testid="stHeader"]{background:#16325c}
 header[data-testid="stHeader"] a, header[data-testid="stHeader"] span, header[data-testid="stHeader"] p{color:#fff !important}
 @media (max-width:700px){.nc-facts{grid-template-columns:1fr}.nc-hero{padding:22px 18px}}
+/* «Что если»: правая колонка остаётся на экране при прокрутке ползунков */
+[class*="st-key-nc_whatif_live"]{position:sticky;top:76px;background:#fff;border:1px solid var(--nc-line);
+  border-radius:14px;padding:14px 16px}
+[data-testid="stColumn"]:has([class*="st-key-nc_whatif_live"]){align-self:flex-start;position:sticky;top:76px}
+[class*="st-key-nc_knob_"]{background:#fff;border:1px solid var(--nc-line);border-radius:10px;padding:8px 14px 2px}
 /* боковая панель */
 .nc-brand{display:flex;align-items:center;gap:10px;margin-bottom:4px}
 .nc-logo{width:38px;height:38px;border-radius:10px;background:#16325c;display:grid;place-items:center}
