@@ -185,6 +185,12 @@ with st.sidebar:
         ss["lang_switch"] = L()
     st.segmented_control("Language", list(i18n.LANGS), format_func=lambda k: i18n.LANGS[k], key="lang_switch",
                          on_change=_set_lang, width="stretch", label_visibility="collapsed")
+    if ss.get("user"):
+        if st.button("👤 " + ss["user"]["display_name"], key="side_account", width="stretch"):
+            ss["go_account"] = True
+    elif st.button(_("Вход") + " / " + _("Регистрация"), key="side_login", icon=":material/login:",
+                   type="primary", width="stretch"):
+        ss["go_account"] = True
     llm = get_llm()
     n_ver = sum(1 for n in kb.norms if n.verified)
     st.markdown(ui.status_line(llm.available, _("Модель ИИ: {m}", m=llm.label) if llm.available
@@ -947,12 +953,14 @@ def page_home():
     except Exception:
         n_checks = None
     st.markdown(ui.hero(len(kb), len(kb.documents) or 4, "30+", n_checks, L()), unsafe_allow_html=True)
-    a, b, _blank = st.columns([1.2, 1, 2.2])
+    a, b, c, _blank = st.columns([1.2, 1.4, 0.8, 0.8])
     if a.button(_("Начать проверку →"), type="primary", width="stretch"):
         st.switch_page(PAGES["page_doc"])
     if b.button(_("Попробовать на примере"), width="stretch"):
         ss["doc_text"] = EXAMPLE.read_text(encoding="utf-8")
         st.switch_page(PAGES["page_doc"])
+    if not ss.get("user") and c.button(_("Вход"), icon=":material/login:", width="stretch"):
+        st.switch_page(PAGES["page_account"])
 
     st.markdown("### " + _("Что умеет NormaCheck KZ"))
     for row in range(0, len(FEATURES), 3):
@@ -980,7 +988,17 @@ PAGES = {
     "page_account": st.Page(page_account, title=(ss["user"]["display_name"] if ss.get("user") else _("Вход")),
                             icon=":material/person:", url_path="vhod"),
 }
-st.navigation(list(PAGES.values()), position="top").run()
+nav = st.navigation(list(PAGES.values()), position="top")
+if ss.pop("go_account", False) and nav is not PAGES["page_account"]:
+    st.switch_page(PAGES["page_account"])
+if nav is PAGES["page_home"]:
+    _left, _right = st.columns([6, 1])
+    with _right:
+        if ss.get("user"):
+            st.page_link(PAGES["page_account"], label=ss["user"]["display_name"], icon=":material/account_circle:")
+        else:
+            st.page_link(PAGES["page_account"], label=_("Вход"), icon=":material/login:")
+nav.run()
 
 if db:
     db_slot.markdown(ui.status_line(True, _("База данных: {k} · проверок: {n}", k=db.kind, n=db.stats()['checks'])),
