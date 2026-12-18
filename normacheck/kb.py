@@ -35,8 +35,10 @@ class Norm:
 
 
 class KnowledgeBase:
-    def __init__(self, path: Path | str = DEFAULT_KB_PATH):
-        raw = json.loads(Path(path).read_text(encoding="utf-8"))
+    def __init__(self, path: Path | str = DEFAULT_KB_PATH, raw: dict | None = None):
+        """Нормы берутся из словаря raw (например, из базы данных) или из JSON-файла path."""
+        if raw is None:
+            raw = json.loads(Path(path).read_text(encoding="utf-8"))
         self.meta: dict = raw.get("meta", {})
         self.documents: dict[str, dict] = {d["code"]: d for d in raw.get("documents", [])}
         self.norms: list[Norm] = [
