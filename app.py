@@ -4,16 +4,18 @@
 """
 from __future__ import annotations
 
-import csv
-from datetime import datetime
+from datetime import timedelta, timezone
 from pathlib import Path
 
 import pandas as pd
 import streamlit as st
 
+import altair as alt
+
 from normacheck.assistant import answer_question, explain_findings, suggest_missing_checks
 from normacheck.extractor import extract_params, read_file
-from normacheck.kb import KnowledgeBase
+from normacheck.db import Database, compliance_score
+from normacheck.kb import DEFAULT_KB_PATH, KnowledgeBase
 from normacheck.llm import LLM, LLMConfig
 from normacheck.report import build_docx, build_markdown
 from normacheck.retriever import NormRetriever
@@ -22,23 +24,45 @@ from normacheck.rules import (OK, ROOM_TYPES, SUBREGIONS, VIOLATION, ProjectPara
 
 ROOT = Path(__file__).parent
 EXAMPLE = ROOT / "data" / "examples" / "poyasnitelnaya_zapiska.txt"
-FEEDBACK = ROOT / "data" / "feedback.csv"
+
+KZ_TZ = timezone(timedelta(hours=5))  # единое время Казахстана, UTC+5
+
+
+def kz_time(series: pd.Series) -> pd.Series:
+    """Время из базы хранится в UTC — показываем по Казахстану."""
+    return pd.to_datetime(series, utc=True).dt.tz_convert(KZ_TZ)
+
 
 st.set_page_config(page_title="NormaCheck KZ", page_icon="🏛️", layout="wide")
 
 
+def _secrets() -> dict:
+    try:
+        return dict(st.secrets)
+    except Exception:
+        return {}
+
+
+@st.cache_resource
+def get_db() -> Database | None:
+    try:
+        db = Database.from_env(_secrets())
+        db.seed_norms(DEFAULT_KB_PATH)
+        return db
+    except Exception as e:  # база недоступна — приложение продолжает работать на norms.json
+        st.session_state["db_error"] = str(e)
+        return None
+
+
 @st.cache_resource
 def load_kb() -> tuple[KnowledgeBase, NormRetriever]:
-    kb = KnowledgeBase()
+    db = get_db()
+    kb = KnowledgeBase(raw=db.load_kb_raw()) if db else KnowledgeBase()
     return kb, NormRetriever(kb)
 
 
 def get_llm() -> LLM:
-    try:
-        secrets = dict(st.secrets)
-    except Exception:
-        secrets = {}
-    cfg = LLMConfig.from_env(secrets)
+    cfg = LLMConfig.from_env(_secrets())
     # ключ из поля хранится в обычной переменной сессии: состояние самого поля Streamlit
     # стирает, как только поле перестаёт показываться (а после ввода ключа оно скрыто)
     if st.session_state.get("api_key"):
@@ -51,15 +75,23 @@ def save_key() -> None:
 
 
 def log_feedback(kind: str, query: str, answer: str, mark: str) -> None:
-    new = not FEEDBACK.exists()
-    try:
-        with FEEDBACK.open("a", encoding="utf-8", newline="") as fh:
-            w = csv.writer(fh)
-            if new:
-                w.writerow(["time", "kind", "query", "answer", "mark"])
-            w.writerow([datetime.now().isoformat(timespec="seconds"), kind, query, answer[:500], mark])
-    except OSError:
-        pass
+    if db:
+        try:
+            db.log_feedback(kind, query, answer, mark)
+        except Exception:
+            pass
+
+
+def restore_check(check_id: int) -> bool:
+    """Открыть сохранённую проверку: параметры, замечания и заключение возвращаются в форму."""
+    loaded = db.load_check(check_id) if db else None
+    if not loaded:
+        return False
+    ss["params"], ss["findings"], ss["conclusion"] = loaded
+    ss["conclusion_note"] = ""
+    ss["check_id"] = check_id
+    ss["form_version"] = ss.get("form_version", 0) + 1
+    return True
 
 
 def show_sources(kb: KnowledgeBase, norms) -> None:
@@ -74,6 +106,7 @@ def show_sources(kb: KnowledgeBase, norms) -> None:
             st.caption(n.text)
 
 
+db = get_db()
 kb, retriever = load_kb()
 ss = st.session_state
 ss.setdefault("params", ProjectParams())
@@ -100,14 +133,19 @@ with st.sidebar:
     n_ver = sum(1 for n in kb.norms if n.verified)
     st.metric("Пунктов норм в базе", len(kb), help="Свои данные проекта: data/norms.json")
     st.caption(f"Сверено с официальными текстами: {n_ver} · требует сверки: {len(kb) - n_ver}")
+    if db:
+        db_slot = st.empty()  # заполняется в конце скрипта, чтобы учесть только что сохранённую проверку
+    else:
+        st.caption("🗄️ База данных недоступна — история не сохраняется.")
     st.divider()
     st.markdown("**Сценарий работы**\n1. Загрузите записку или введите параметры\n"
                 "2. Запустите проверку\n3. Задайте вопросы по замечаниям\n4. Скачайте отчёт")
     st.divider()
     st.caption("Справочный инструмент для студентов. Не заменяет экспертизу проекта.")
 
-tab_doc, tab_check, tab_qa, tab_report, tab_kb = st.tabs(
-    ["📄 1. Разбор записки", "📐 2. Проверка проекта", "💬 3. Вопрос по нормам", "📑 4. Отчёт", "📚 База норм"])
+tab_doc, tab_check, tab_qa, tab_report, tab_hist, tab_kb = st.tabs(
+    ["📄 1. Разбор записки", "📐 2. Проверка проекта", "💬 3. Вопрос по нормам", "📑 4. Отчёт",
+     "📈 История и прогресс", "📚 База норм"])
 import streamlit as st
 
 st.sidebar.warning(
@@ -301,6 +339,13 @@ with tab_check:
             concl = explain_findings(ss["params"], ss["findings"], retriever, llm)
         ss["conclusion"] = concl.text
         ss["conclusion_note"] = concl.note
+        if db and ss["findings"]:
+            try:
+                prev = db.checks_of(ss["params"].name or "Проект")
+                ss["check_id"] = db.save_check(ss["params"], ss["findings"], concl.text)
+                ss["prev_check_id"] = prev[-1]["id"] if prev else None
+            except Exception as e:
+                st.warning(f"Проверка выполнена, но не сохранилась в базе: {e}")
 
     findings = ss["findings"]
     if findings is not None:
@@ -313,6 +358,17 @@ with tab_check:
             b.metric("Нарушений", s["violation"])
             c.metric("Уточнить", s["warning"])
             d.metric("Соответствует", s["ok"])
+            prev_id = ss.get("prev_check_id")
+            prev = db.load_check(prev_id) if (db and prev_id) else None
+            if prev:
+                ch = Database.diff(prev[1], findings)
+                old_v = sum(1 for x in prev[1] if x.status == VIOLATION)
+                st.info(f"📈 По сравнению с прошлой проверкой этого проекта: нарушений было **{old_v}**, "
+                        f"стало **{s['violation']}**. Исправлено: {len(ch['fixed'])}, новых: {len(ch['new'])}. "
+                        "Подробности — на вкладке «История и прогресс».")
+            elif db and ss.get("check_id"):
+                st.caption("💾 Проверка сохранена. Исправьте проект и проверьте снова — "
+                           "на вкладке «История и прогресс» появится динамика.")
             order = {VIOLATION: 0, "warning": 1, OK: 2}
             sorted_findings = sorted(findings, key=lambda x: order[x.status])
             priority_findings = [x for x in sorted_findings if x.status == VIOLATION]
@@ -382,6 +438,11 @@ with tab_qa:
             ans = answer_question(q, retriever, llm)
         ss["chat"].append({"role": "assistant", "text": ans.text, "note": ans.note, "q": q,
                            "sources": [n.id for n in ans.sources]})
+        if db:
+            try:
+                db.log_question(q, ans.text, [n.id for n in ans.sources])
+            except Exception:
+                pass
         st.rerun()
 
 # ---------------------------------------------------------------- 4. Отчёт
@@ -400,6 +461,110 @@ with tab_report:
                           mime="text/markdown", width="stretch")
         st.markdown(md)
 
+# ---------------------------------------------------------------- История и прогресс
+STATUS_COLORS = alt.Scale(domain=["Нарушения", "Уточнить", "Соответствует"],
+                          range=["#d64545", "#e0a526", "#2e9e6a"])
+
+with tab_hist:
+    if not db:
+        st.warning("База данных не подключена — история проверок недоступна. "
+                   + (f"Ошибка: {ss.get('db_error')}" if ss.get("db_error") else ""))
+    else:
+        st.subheader("Мой проект: было → стало")
+        st.caption("Каждая проверка сохраняется в базе данных. Исправьте проект, проверьте снова "
+                   "под тем же названием объекта — и здесь будет видно, как уменьшается число нарушений.")
+        projects = db.projects()
+        if not projects:
+            st.info("Пока нет сохранённых проверок. Выполните проверку на вкладке «2. Проверка проекта».")
+        else:
+            names = [pr["project"] for pr in projects]
+            cur = ss["params"].name if ss["params"].name in names else names[0]
+            proj = st.selectbox("Проект", names, index=names.index(cur),
+                                format_func=lambda n: f"{n} · проверок: "
+                                f"{next(pr['n'] for pr in projects if pr['project'] == n)}")
+            history = db.checks_of(proj)
+            first, last = history[0], history[-1]
+
+            a, b, c, d = st.columns(4)
+            a.metric("Проверок", len(history))
+            b.metric("Нарушений сейчас", last["violations"],
+                     delta=last["violations"] - first["violations"] if len(history) > 1 else None,
+                     delta_color="inverse")
+            c.metric("Индекс соответствия", f"{last['score']:.0f} %",
+                     delta=f"{last['score'] - first['score']:+.0f} п.п." if len(history) > 1 else None)
+            d.metric("Первая проверка", kz_time(pd.Series([first["created_at"]])).iloc[0].strftime("%d.%m.%Y"))
+
+            hdf = pd.DataFrame(history)
+            hdf["created_at"] = kz_time(hdf["created_at"])
+            hdf["Версия"] = [f"v{i}" for i in range(1, len(hdf) + 1)]
+            long = hdf.melt(id_vars=["Версия"], value_vars=["violations", "warnings", "ok"],
+                            var_name="Статус", value_name="Пунктов")
+            long["Статус"] = long["Статус"].map({"violations": "Нарушения", "warnings": "Уточнить",
+                                                 "ok": "Соответствует"})
+            chart = (alt.Chart(long).mark_bar()
+                     .encode(x=alt.X("Версия:N", sort=list(hdf["Версия"]), title="Версия проекта",
+                                     axis=alt.Axis(labelAngle=0)),
+                             y=alt.Y("Пунктов:Q", title="Пунктов проверки"),
+                             color=alt.Color("Статус:N", scale=STATUS_COLORS, legend=alt.Legend(orient="top")),
+                             order=alt.Order("Статус:N", sort="descending"),
+                             tooltip=["Версия", "Статус", "Пунктов"])
+                     .properties(height=280))
+            st.altair_chart(chart, width="stretch")
+
+            if len(history) > 1:
+                st.markdown("#### Что изменилось с первой версии")
+                old = db.load_check(first["id"])
+                new = db.load_check(last["id"])
+                ch = Database.diff(old[1], new[1])
+                c1, c2, c3 = st.columns(3)
+                with c1:
+                    st.markdown(f"**✅ Исправлено: {len(ch['fixed'])}**")
+                    for f in ch["fixed"]:
+                        st.success(f"{f.title}\n\nсейчас: {f.actual}")
+                with c2:
+                    st.markdown(f"**🔴 Осталось: {len(ch['left'])}**")
+                    for f in ch["left"]:
+                        st.error(f"{f.title}\n\n{f.actual} → нужно {f.required}")
+                with c3:
+                    st.markdown(f"**⚠️ Появилось новых: {len(ch['new'])}**")
+                    for f in ch["new"]:
+                        st.warning(f"{f.title}\n\n{f.actual} → нужно {f.required}")
+
+            st.markdown("#### Все проверки проекта")
+            show = hdf[["Версия", "created_at", "violations", "warnings", "ok", "score", "id"]].rename(columns={
+                "created_at": "Дата", "violations": "Нарушений", "warnings": "Уточнить",
+                "ok": "Соответствует", "score": "Индекс, %", "id": "№ в базе"})
+            show["Дата"] = show["Дата"].dt.strftime("%d.%m.%Y %H:%M")
+            st.dataframe(show.iloc[::-1], hide_index=True, width="stretch")
+            a, b, _ = st.columns([2, 1, 2])
+            pick = a.selectbox("Открыть версию", list(hdf["Версия"])[::-1], label_visibility="collapsed")
+            if b.button("Открыть", width="stretch"):
+                if restore_check(int(hdf.loc[hdf["Версия"] == pick, "id"].iloc[0])):
+                    ss["prev_check_id"] = None
+                    st.success(f"Версия {pick} загружена — см. вкладки «2. Проверка проекта» и «4. Отчёт».")
+
+        st.divider()
+        st.subheader("Статистика сервиса")
+        stt = db.stats()
+        a, b, c, d = st.columns(4)
+        a.metric("Проверок всего", stt["checks"])
+        b.metric("Проектов", stt["projects"])
+        c.metric("Вопросов по нормам", stt["questions"])
+        d.metric("Полезных ответов 👍", f"{stt['good_share']} %" if stt["good_share"] is not None else "—",
+                 help=f"👍 {stt['good']} · 👎 {stt['bad']}")
+        if stt["top_violations"]:
+            st.markdown("**Самые частые нарушения в проектах студентов**")
+            tv = pd.DataFrame(stt["top_violations"], columns=["Нарушение", "Раз"])
+            st.altair_chart(
+                alt.Chart(tv).mark_bar(color="#d64545")
+                .encode(x=alt.X("Раз:Q", title="Сколько раз встретилось"),
+                        y=alt.Y("Нарушение:N", sort="-x", title=None, axis=alt.Axis(labelLimit=320)),
+                        tooltip=["Нарушение", "Раз"])
+                .properties(height=36 * len(tv) + 20),
+                width="stretch")
+            st.caption("Эти данные показывают, какие нормы студенты нарушают чаще всего, — "
+                       "на них стоит обратить внимание при проектировании.")
+
 # ---------------------------------------------------------------- База норм
 with tab_kb:
     st.subheader("База знаний")
@@ -409,4 +574,38 @@ with tab_kb:
              "Статус": "сверено" if n.verified else "требует сверки"} for n in kb.norms
             if flt.lower() in (n.text + n.topic + n.doc).lower()]
     st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch", height=520)
-    st.caption("Чтобы добавить норму, допишите запись в data/norms.json и перезапустите приложение.")
+    if not db:
+        st.caption("Чтобы добавить норму, допишите запись в data/norms.json и перезапустите приложение.")
+    else:
+        st.caption(f"Нормы хранятся в базе данных ({db.kind}). Новая норма сразу участвует в поиске и ответах.")
+        with st.expander("➕ Добавить пункт нормы"):
+            with st.form("add_norm", clear_on_submit=True):
+                a, b, c = st.columns(3)
+                n_id = a.text_input("ID (латиницей)", placeholder="RES-CORR-02")
+                n_doc = b.selectbox("Документ", list(kb.documents) or ["СП РК"], accept_new_options=True)
+                n_clause = c.text_input("Пункт", placeholder="п. 4.2.5")
+                n_topic = st.text_input("Тема", placeholder="Коридоры, ширина")
+                n_text = st.text_area("Текст требования")
+                a, b = st.columns([3, 1])
+                n_kw = a.text_input("Ключевые слова через запятую", placeholder="коридор, ширина")
+                n_status = b.selectbox("Статус", ["to_verify", "verified"],
+                                       format_func=lambda x: "сверено" if x == "verified" else "требует сверки")
+                pwd = st.text_input("Пароль редактора", type="password")
+                if st.form_submit_button("Сохранить в базу", type="primary"):
+                    if pwd != _secrets().get("ADMIN_PASSWORD", "normacheck"):
+                        st.error("Неверный пароль редактора.")
+                    elif not (n_id.strip() and n_clause.strip() and n_text.strip()):
+                        st.error("Заполните ID, пункт и текст требования.")
+                    else:
+                        try:
+                            db.add_norm(n_id.strip(), n_doc, n_clause.strip(), n_topic.strip() or "Прочее",
+                                        n_text.strip(), [k.strip() for k in n_kw.split(",") if k.strip()],
+                                        n_status)
+                            load_kb.clear()
+                            st.success("Норма добавлена в базу.")
+                            st.rerun()
+                        except ValueError as e:
+                            st.error(str(e))
+
+if db:
+    db_slot.caption(f"🗄️ База данных: {db.kind} · проверок сохранено: {db.stats()['checks']}")
