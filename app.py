@@ -19,6 +19,7 @@ from normacheck.kb import DEFAULT_KB_PATH, KnowledgeBase
 from normacheck.llm import LLM, LLMConfig
 from normacheck.report import build_docx, build_markdown
 from normacheck.retriever import NormRetriever
+from normacheck.visual import ICON, building_svg, gauge_svg, group_by_zone
 from normacheck.rules import (OK, ROOM_TYPES, SUBREGIONS, VIOLATION, ProjectParams, Room, check_project,
                               summarize)
 
@@ -360,11 +361,38 @@ with tab_check:
             st.info("Нет данных для проверки: заполните хотя бы один показатель.")
         else:
             s = summarize(findings)
-            a, b, c, d = st.columns(4)
-            a.metric("Проверено", s["total"])
-            b.metric("Нарушений", s["violation"])
-            c.metric("Уточнить", s["warning"])
-            d.metric("Соответствует", s["ok"])
+            score = compliance_score(s["total"], s["violation"], s["warning"])
+            g, m = st.columns([1, 1.4], vertical_alignment="center")
+            with g:
+                st.markdown("**Индекс соответствия нормам**")
+                st.markdown(gauge_svg(score), unsafe_allow_html=True)
+            with m:
+                a, b = st.columns(2)
+                a.metric("Проверено пунктов", s["total"])
+                b.metric("🔴 Нарушений", s["violation"])
+                a.metric("🟡 Уточнить", s["warning"])
+                b.metric("🟢 Соответствует", s["ok"])
+                st.caption("Индекс = доля пунктов без нарушений; «уточнить» считается за половину.")
+
+            zones = group_by_zone(findings)
+            st.markdown("#### Где проблемы в здании")
+            st.markdown(building_svg(zones), unsafe_allow_html=True)
+            checked = [z for z in zones.values() if z.findings]
+            pick = st.pills(
+                "Выберите зону, чтобы увидеть её замечания", [z.key for z in checked],
+                format_func=lambda k: f"{ICON[zones[k].status]} {zones[k].name}"
+                + (f" · {zones[k].n_bad}" if zones[k].n_bad else ""),
+                key="zone_pick")
+            if pick:
+                z = zones[pick]
+                with st.container(border=True):
+                    st.markdown(f"**{ICON[z.status]} {z.name}**: проверено {len(z.findings)}, "
+                                f"нарушений {z.n_bad}")
+                    for f in sorted(z.findings, key=lambda x: {VIOLATION: 0, "warning": 1, OK: 2}[x.status]):
+                        line = f"{ICON[f.status]} **{f.title}** — факт: {f.actual}, норма: {f.required}"
+                        if f.status != OK and f.advice:
+                            line += f"  \n  ↳ *Как исправить:* {f.advice}"
+                        st.markdown(line)
             prev_id = ss.get("prev_check_id")
             prev = db.load_check(prev_id) if (db and prev_id) else None
             if prev:
