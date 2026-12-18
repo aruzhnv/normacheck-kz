@@ -1,5 +1,21 @@
 [theme]
-primaryColor = "#1F6FEB"
+base = "light"
+primaryColor = "#1e4f8f"
+backgroundColor = "#f6f3ec"
+secondaryBackgroundColor = "#ece7dc"
+textColor = "#14213d"
+font = "Inter:https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap"
+headingFont = "Manrope:https://fonts.googleapis.com/css2?family=Manrope:wght@600;700;800&display=swap"
+baseRadius = "10px"
+buttonRadius = "10px"
+showWidgetBorder = true
+borderColor = "#ddd6c8"
+redColor = "#d64545"
+greenColor = "#2e9e6a"
+yellowColor = "#e0a526"
+
+[theme.sidebar]
+backgroundColor = "#fbfaf6"
 
 [browser]
 gatherUsageStats = false
