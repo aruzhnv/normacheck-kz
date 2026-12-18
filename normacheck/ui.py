@@ -5,6 +5,8 @@
 """
 from __future__ import annotations
 
+from . import i18n
+
 CSS = """
 <style>
 :root{
@@ -89,35 +91,35 @@ LOGO = ('<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#f2
         '<path d="M9 21v-6h6v6"/><path d="M9 11h.01M15 11h.01"/></svg>')
 
 
-def hero(n_norms: int, n_docs: int, n_rules: int, n_checks: int | None) -> str:
-    checks = (f'<div class="nc-stat"><div class="v">{n_checks}</div><div class="l">проверок проведено</div></div>'
+def hero(n_norms: int, n_docs: int, n_rules, n_checks: int | None, lang: str = "ru") -> str:
+    t = lambda x: i18n.t(x, lang)  # noqa: E731
+    checks = (f'<div class="nc-stat"><div class="v">{n_checks}</div><div class="l">{t("проверок проведено")}</div></div>'
               if n_checks is not None else
-              '<div class="nc-stat"><div class="v">DOCX</div><div class="l">готовый отчёт</div></div>')
+              f'<div class="nc-stat"><div class="v">DOCX</div><div class="l">{t("готовый отчёт")}</div></div>')
     return f"""
 <div class="nc-hero"><div class="nc-hero-grid">
  <div class="nc-hero-main">
-  <span class="nc-tag">ИИ-ассистент · нормы Республики Казахстан</span>
-  <h1>Проверьте проект по строительным нормам за минуту</h1>
-  <p>Загрузите пояснительную записку — ИИ найдёт параметры здания, сверит их с СП РК и техрегламентами
-  и покажет каждое замечание со ссылкой на пункт нормы.</p>
+  <span class="nc-tag">{t("ИИ-ассистент · нормы Республики Казахстан")}</span>
+  <h1>{t("Проверьте проект по строительным нормам за минуту")}</h1>
+  <p>{t("HERO_TEXT")}</p>
   <div class="nc-steps">
-   <span class="nc-step"><b>1</b>Загрузите записку</span>
-   <span class="nc-step"><b>2</b>Проверьте проект</span>
-   <span class="nc-step"><b>3</b>Исправьте и скачайте отчёт</span>
+   <span class="nc-step"><b>1</b>{t("Загрузите записку")}</span>
+   <span class="nc-step"><b>2</b>{t("Проверьте проект")}</span>
+   <span class="nc-step"><b>3</b>{t("Исправьте и скачайте отчёт")}</span>
   </div>
  </div>
  <div class="nc-stats">
-  <div class="nc-stat"><div class="v">{n_norms}</div><div class="l">пунктов норм РК</div></div>
-  <div class="nc-stat"><div class="v">{n_rules}</div><div class="l">автоматических проверок</div></div>
-  <div class="nc-stat"><div class="v">{n_docs}</div><div class="l">нормативных документов</div></div>
+  <div class="nc-stat"><div class="v">{n_norms}</div><div class="l">{t("пунктов норм РК")}</div></div>
+  <div class="nc-stat"><div class="v">{n_rules}</div><div class="l">{t("автоматических проверок")}</div></div>
+  <div class="nc-stat"><div class="v">{n_docs}</div><div class="l">{t("нормативных документов")}</div></div>
   {checks}
  </div>
 </div></div>"""
 
 
-def brand() -> str:
+def brand(lang: str = "ru") -> str:
     return (f'<div class="nc-brand"><div class="nc-logo">{LOGO}</div><div><div class="t">NormaCheck KZ</div>'
-            '<div class="s">проверка проектов по нормам РК</div></div></div>')
+            f'<div class="s">{i18n.t("проверка проектов по нормам РК", lang)}</div></div></div>')
 
 
 def status_line(ok: bool, text: str) -> str:
@@ -128,21 +130,22 @@ def status_line(ok: bool, text: str) -> str:
 STATUS_LABEL = {"violation": "Нарушение", "warning": "Уточнить", "ok": "Соответствует"}
 
 
-def card_head(status: str, title: str) -> str:
-    return (f'<div class="nc-card-head"><span class="nc-chip {status}">{STATUS_LABEL[status]}</span>'
+def card_head(status: str, title: str, lang: str = "ru") -> str:
+    return (f'<div class="nc-card-head"><span class="nc-chip {status}">{i18n.t(STATUS_LABEL[status], lang)}</span>'
             f'<span class="nc-card-title">{_esc(title)}</span></div>')
 
 
-def card_facts(actual: str, required: str, refs: str) -> str:
+def card_facts(actual: str, required: str, refs: str, lang: str = "ru") -> str:
+    t = lambda x: i18n.t(x, lang)  # noqa: E731
     return ('<div class="nc-facts">'
-            f'<div class="nc-fact"><div class="l">В проекте</div><div class="v">{_esc(actual)}</div></div>'
-            f'<div class="nc-fact"><div class="l">Требует норма</div><div class="v">{_esc(required)}</div></div>'
-            f'<div class="nc-fact"><div class="l">Основание</div><div class="v" style="font-size:13.5px">{_esc(refs)}</div></div>'
+            f'<div class="nc-fact"><div class="l">{t("В проекте")}</div><div class="v">{_esc(actual)}</div></div>'
+            f'<div class="nc-fact"><div class="l">{t("Требует норма")}</div><div class="v">{_esc(required)}</div></div>'
+            f'<div class="nc-fact"><div class="l">{t("Основание")}</div><div class="v" style="font-size:13.5px">{_esc(refs)}</div></div>'
             '</div>')
 
 
-def fix_box(text: str) -> str:
-    return f'<div class="nc-fix"><b>Как исправить:</b> {_esc(text)}</div>'
+def fix_box(text: str, lang: str = "ru") -> str:
+    return f'<div class="nc-fix"><b>{i18n.t("Как исправить", lang)}:</b> {_esc(text)}</div>'
 
 
 def _esc(s: str) -> str:
