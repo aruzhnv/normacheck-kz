@@ -4,7 +4,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 
-from . import prompts
+from . import i18n, prompts
 from .kb import Norm
 from .llm import LLM, LLMError
 from .retriever import NormRetriever
@@ -40,7 +40,7 @@ def _offline_answer(hits_norms: list[Norm], note: str = "") -> Answer:
     return Answer("Найденные пункты норм (без генерации текста моделью):\n\n" + body, top, "offline", note)
 
 
-def answer_question(question: str, retriever: NormRetriever, llm: LLM, k: int = 6) -> Answer:
+def answer_question(question: str, retriever: NormRetriever, llm: LLM, k: int = 6, lang: str = "ru") -> Answer:
     hits = retriever.search(question, k=k)
     norms = [h.norm for h in hits]
     if not norms:
@@ -48,7 +48,7 @@ def answer_question(question: str, retriever: NormRetriever, llm: LLM, k: int = 
     if not llm.available:
         return _offline_answer(norms, "Модель не подключена: показаны найденные пункты.")
     try:
-        text = llm.chat(prompts.QA_SYSTEM,
+        text = llm.chat(prompts.QA_SYSTEM + i18n.AI_LANG.get(lang, ""),
                         prompts.QA_USER.format(context=format_context(norms), question=question))
     except LLMError as e:
         return _offline_answer(norms, f"{e}. Показаны найденные пункты.")
@@ -70,7 +70,8 @@ def findings_to_text(findings: list[Finding]) -> str:
     )
 
 
-def explain_findings(params: ProjectParams, findings: list[Finding], retriever: NormRetriever, llm: LLM) -> Answer:
+def explain_findings(params: ProjectParams, findings: list[Finding], retriever: NormRetriever, llm: LLM,
+                     lang: str = "ru") -> Answer:
     problems = [f for f in findings if f.status != OK]
     ids = list(dict.fromkeys(i for f in problems for i in f.norm_ids))
     norms = retriever.by_ids(ids)
@@ -79,7 +80,7 @@ def explain_findings(params: ProjectParams, findings: list[Finding], retriever: 
                       "проверены только те показатели, которые вы указали.", norms, "offline")
     if llm.available:
         try:
-            text = llm.chat(prompts.EXPLAIN_SYSTEM, prompts.EXPLAIN_USER.format(
+            text = llm.chat(prompts.EXPLAIN_SYSTEM + i18n.AI_LANG.get(lang, ""), prompts.EXPLAIN_USER.format(
                 name=params.name, building_type=params.building_type,
                 findings=findings_to_text(problems), context=format_context(norms)))
             return Answer(text, norms, "llm")
@@ -94,14 +95,14 @@ def explain_findings(params: ProjectParams, findings: list[Finding], retriever: 
     return Answer("\n".join(lines), norms, "offline", note)
 
 
-def suggest_missing_checks(description: str, retriever: NormRetriever, llm: LLM) -> Answer:
+def suggest_missing_checks(description: str, retriever: NormRetriever, llm: LLM, lang: str = "ru") -> Answer:
     """Третья ИИ-функция: по описанию проекта подсказывает, какие нормы ещё стоит проверить."""
     hits = retriever.search(description[:2000], k=10, min_score=0.02)
     norms = [h.norm for h in hits]
     if not llm.available or not norms:
         return _offline_answer(norms, "Модель не подключена: показаны нормы, близкие к описанию.")
     try:
-        text = llm.chat(prompts.REVIEW_SYSTEM,
+        text = llm.chat(prompts.REVIEW_SYSTEM + i18n.AI_LANG.get(lang, ""),
                         f"Описание проекта:\n{description[:6000]}\n\n<нормы>\n{format_context(norms)}\n</нормы>",
                         max_tokens=800)
     except LLMError as e:
