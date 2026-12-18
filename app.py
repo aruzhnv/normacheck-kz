@@ -19,6 +19,7 @@ from normacheck.kb import DEFAULT_KB_PATH, KnowledgeBase
 from normacheck.llm import LLM, LLMConfig
 from normacheck.report import build_docx, build_markdown
 from normacheck.retriever import NormRetriever
+from normacheck import ui
 from normacheck.visual import ICON, building_svg, gauge_svg, group_by_zone
 from normacheck.rules import (OK, ROOM_TYPES, SUBREGIONS, VIOLATION, ProjectParams, Room, check_project,
                               summarize)
@@ -121,49 +122,39 @@ ss.setdefault("conclusion", "")
 ss.setdefault("chat", [])
 
 # ---------------------------------------------------------------- боковая панель
+st.markdown(ui.CSS, unsafe_allow_html=True)
+
 with st.sidebar:
-    st.title("🏛️ NormaCheck KZ")
-    st.caption("ИИ-ассистент по строительным нормам Республики Казахстан")
+    st.markdown(ui.brand(), unsafe_allow_html=True)
+    st.write("")
     llm = get_llm()
+    n_ver = sum(1 for n in kb.norms if n.verified)
+    st.markdown(ui.status_line(llm.available, f"Модель ИИ: {llm.label}" if llm.available
+                               else "Модель ИИ не подключена (офлайн-режим)"), unsafe_allow_html=True)
+    if db:
+        db_slot = st.empty()  # заполняется в конце скрипта, чтобы учесть только что сохранённую проверку
+    else:
+        st.markdown(ui.status_line(False, "База данных недоступна"), unsafe_allow_html=True)
+        if ss.get("db_error"):
+            st.caption(f"Причина: {ss['db_error']}")
+    st.markdown(ui.status_line(True, f"Норм в базе: {len(kb)} (сверено {n_ver})"), unsafe_allow_html=True)
     if llm.available:
-        st.success(f"Модель подключена: {llm.label}")
         if st.session_state.get("api_key") and st.button("Сменить ключ"):
             st.session_state["api_key"] = ""
             st.rerun()
     else:
-        st.warning("Модель не подключена — работает офлайн-режим (поиск и проверка без текста ИИ).")
-        st.text_input("API-ключ (Gemini / Groq / OpenAI)", type="password", key="user_key_input",
-                      on_change=save_key,
-                      help="Ключ хранится до закрытия вкладки. Чтобы не вводить каждый раз, "
-                           "запишите его в .streamlit/secrets.toml.")
-    n_ver = sum(1 for n in kb.norms if n.verified)
-    st.metric("Пунктов норм в базе", len(kb), help="Свои данные проекта: data/norms.json")
-    st.caption(f"Сверено с официальными текстами: {n_ver} · требует сверки: {len(kb) - n_ver}")
-    if db:
-        db_slot = st.empty()  # заполняется в конце скрипта, чтобы учесть только что сохранённую проверку
-    else:
-        st.caption("🗄️ База данных недоступна — история не сохраняется.")
-        if ss.get("db_error"):
-            st.caption(f"Причина: {ss['db_error']}")
+        with st.expander("🔑 Подключить свой ключ ИИ"):
+            st.text_input("API-ключ (Gemini / Groq / OpenAI)", type="password", key="user_key_input",
+                          on_change=save_key,
+                          help="Ключ хранится до закрытия вкладки. Без ключа работают поиск, проверка и отчёт.")
     st.divider()
-    st.markdown("**Сценарий работы**\n1. Загрузите записку или введите параметры\n"
-                "2. Запустите проверку\n3. Задайте вопросы по замечаниям\n4. Скачайте отчёт")
-    st.divider()
-    st.caption("Справочный инструмент для студентов. Не заменяет экспертизу проекта.")
+    st.markdown('<div class="nc-note">⚠️ Учебный справочный инструмент. Не заменяет государственную '
+                'экспертизу: результаты нужно проверить у специалиста (ГИП/ГАП) и сверить с актуальной '
+                'редакцией норм на <a href="https://egfntd.kz">egfntd.kz</a> и '
+                '<a href="https://adilet.zan.kz">adilet.zan.kz</a>.</div>', unsafe_allow_html=True)
 
-tab_doc, tab_check, tab_qa, tab_report, tab_hist, tab_kb = st.tabs(
-    ["📄 1. Разбор записки", "📐 2. Проверка проекта", "💬 3. Вопрос по нормам", "📑 4. Отчёт",
-     "📈 История и прогресс", "📚 База норм"])
-import streamlit as st
-
-st.sidebar.warning(
-    "⚠️ **Обратите внимание:** Приложение работает в учебном режиме и не заменяет "
-    "государственную или ведомственную экспертизу. Все результаты носят справочный характер, "
-    "требуют проверки специалистом (ГИП/ГАП) и сверки с актуальной базой НТД "
-    "([egfntd.kz](https://egfntd.kz) / [adilet.zan.kz](https://adilet.zan.kz))."
-)
 # ---------------------------------------------------------------- 1. Разбор записки
-with tab_doc:
+def page_doc():
     st.subheader("Разбор пояснительной записки")
     st.write("Загрузите пояснительную записку (PDF, DOCX, TXT) или вставьте текст. "
              "ИИ найдёт в ней параметры здания и заполнит форму проверки.")
@@ -183,8 +174,11 @@ with tab_doc:
             ss["uploaded_name"] = up.name
         except Exception as e:
             st.error(f"Не удалось прочитать файл: {e}")
+    if "doc_text" not in ss and ss.get("doc_text_keep"):  # текст сохраняется при переходе между разделами
+        ss["doc_text"] = ss["doc_text_keep"]
     text = st.text_area("Текст записки", key="doc_text", height=260,
                         placeholder="Например: «Ширина внеквартирного коридора — 1,3 м, уклон пандуса — 10 %…»")
+    ss["doc_text_keep"] = text
     if st.button("🔍 Извлечь параметры", type="primary", disabled=not (text or "").strip()):
         with st.spinner("Читаю записку…"):
             params, how = extract_params(text, llm)
@@ -192,8 +186,8 @@ with tab_doc:
         ss["findings"] = None
         ss["conclusion"] = ""
         ss["form_version"] = ss.get("form_version", 0) + 1
-        st.success(f"{how}. Найдено показателей: {params.filled_count()}. "
-                   "Проверьте их на вкладке «2. Проверка проекта».")
+        st.success(f"{how}. Найдено показателей: {params.filled_count()}.")
+        st.page_link(PAGES["page_check"], label="Перейти к проверке проекта →", icon="📐")
     if ss["params"].filled_count() and text:
         d = {k: v for k, v in ss["params"].to_dict().items() if v not in (None, [], "") and k != "rooms"}
         with st.expander("Что извлечено", expanded=True):
@@ -209,7 +203,7 @@ with tab_doc:
             show_sources(kb, ans.sources)
 
 # ---------------------------------------------------------------- 2. Проверка
-with tab_check:
+def page_check():
     st.subheader("Проверка параметров проекта")
     st.caption("Заполняйте только то, что есть в проекте: пустые поля не проверяются.")
     p: ProjectParams = ss["params"]
@@ -400,49 +394,48 @@ with tab_check:
                 old_v = sum(1 for x in prev[1] if x.status == VIOLATION)
                 st.info(f"📈 По сравнению с прошлой проверкой этого проекта: нарушений было **{old_v}**, "
                         f"стало **{s['violation']}**. Исправлено: {len(ch['fixed'])}, новых: {len(ch['new'])}. "
-                        "Подробности — на вкладке «История и прогресс».")
+                        "Подробности — в разделе «История».")
             elif db and ss.get("check_id"):
                 st.caption("💾 Проверка сохранена. Исправьте проект и проверьте снова — "
-                           "на вкладке «История и прогресс» появится динамика.")
+                           "в разделе «История» появится динамика.")
             order = {VIOLATION: 0, "warning": 1, OK: 2}
             sorted_findings = sorted(findings, key=lambda x: order[x.status])
             priority_findings = [x for x in sorted_findings if x.status == VIOLATION]
             other_findings = [x for x in sorted_findings if x.status != VIOLATION]
 
-            def render_finding_card(item, expanded: bool = False):
-                icon = {"violation": "🔴", "warning": "🟡", "ok": "🟢"}[item.status]
+            def render_finding_card(item, i: int):
                 refs = "; ".join(n.ref for n in retriever.by_ids(item.norm_ids)) or "—"
-                with st.expander(
-                    f"{icon} {item.title} — факт: {item.actual} | норма: {item.required} | {refs}",
-                    expanded=expanded,
-                ):
-                    c1, c2, c3 = st.columns(3)
-                    c1.markdown(f"**Фактическое значение:**\n\n`{item.actual}`")
-                    c2.markdown(f"**Требование:**\n\n`{item.required}`")
-                    c3.markdown(f"**Нормативное основание:**\n\n`{refs}`")
-                    st.write(item.message)
-                    if item.advice:
-                        st.markdown(f"**Как исправить:** {item.advice}")
-                    for n in retriever.by_ids(item.norm_ids):
-                        st.caption(f"«{n.text}»" + ("" if n.verified else " — ⚠️ требует сверки с актуальной редакцией"))
+                with st.container(key=f"nc_card_{item.status}_{i}"):
+                    st.markdown(ui.card_head(item.status, item.title) + ui.card_facts(item.actual, item.required, refs)
+                                + (ui.fix_box(item.advice) if item.advice and item.status != OK else ""),
+                                unsafe_allow_html=True)
+                    if item.status != OK:
+                        st.caption(item.message)
+                    norms = retriever.by_ids(item.norm_ids)
+                    if norms:
+                        with st.expander("Текст нормы"):
+                            for n in norms:
+                                st.caption(f"**{n.ref}** — «{n.text}»"
+                                           + ("" if n.verified else " — ⚠️ требует сверки с актуальной редакцией"))
 
             if priority_findings:
-                st.markdown("#### 🚨 Приоритетные замечания (нарушения)")
-                for f in priority_findings:
-                    render_finding_card(f, expanded=True)
+                st.markdown(f"#### 🚨 Что нужно исправить · {len(priority_findings)}")
+                for i, f in enumerate(priority_findings):
+                    render_finding_card(f, i)
 
             if other_findings:
-                st.markdown("#### Остальные пункты проверки")
-                for f in other_findings:
-                    render_finding_card(f, expanded=False)
+                with st.expander(f"Остальные пункты проверки · {len(other_findings)}"):
+                    for i, f in enumerate(other_findings):
+                        render_finding_card(f, 1000 + i)
             st.markdown("### Заключение ИИ-ассистента")
             st.markdown(ss["conclusion"])
             if ss.get("conclusion_note"):
                 st.info(ss["conclusion_note"])
-            st.success("Отчёт готов — скачайте его на вкладке «4. Отчёт».")
+            st.success("Отчёт готов.")
+            st.page_link(PAGES["page_report"], label="Скачать отчёт →", icon="📑")
 
 # ---------------------------------------------------------------- 3. Вопросы
-with tab_qa:
+def page_qa():
     st.subheader("Вопрос по нормам")
     st.caption("Ассистент отвечает только по своей базе норм РК и показывает пункты, на которые опирается.")
     examples = ["Какой уклон пандуса допускается?", "Минимальная площадь кухни в однокомнатной квартире?",
@@ -481,10 +474,10 @@ with tab_qa:
         st.rerun()
 
 # ---------------------------------------------------------------- 4. Отчёт
-with tab_report:
+def page_report():
     st.subheader("Отчёт с замечаниями")
     if not ss["findings"]:
-        st.info("Сначала выполните проверку на вкладке «2. Проверка проекта».")
+        st.info("Сначала выполните проверку в разделе «Проверка».")
     else:
         md = build_markdown(ss["params"], ss["findings"], ss["conclusion"], kb)
         docx_bytes = build_docx(ss["params"], ss["findings"], ss["conclusion"], kb)
@@ -500,7 +493,7 @@ with tab_report:
 STATUS_COLORS = alt.Scale(domain=["Нарушения", "Уточнить", "Соответствует"],
                           range=["#d64545", "#e0a526", "#2e9e6a"])
 
-with tab_hist:
+def page_hist():
     if not db:
         st.warning("База данных не подключена — история проверок недоступна. "
                    + (f"Ошибка: {ss.get('db_error')}" if ss.get("db_error") else ""))
@@ -510,7 +503,7 @@ with tab_hist:
                    "под тем же названием объекта — и здесь будет видно, как уменьшается число нарушений.")
         projects = db.projects()
         if not projects:
-            st.info("Пока нет сохранённых проверок. Выполните проверку на вкладке «2. Проверка проекта».")
+            st.info("Пока нет сохранённых проверок. Выполните проверку в разделе «Проверка».")
         else:
             names = [pr["project"] for pr in projects]
             cur = ss["params"].name if ss["params"].name in names else names[0]
@@ -576,7 +569,7 @@ with tab_hist:
             if b.button("Открыть", width="stretch"):
                 if restore_check(int(hdf.loc[hdf["Версия"] == pick, "id"].iloc[0])):
                     ss["prev_check_id"] = None
-                    st.success(f"Версия {pick} загружена — см. вкладки «2. Проверка проекта» и «4. Отчёт».")
+                    st.success(f"Версия {pick} загружена — см. разделы «Проверка» и «Отчёт».")
 
         st.divider()
         st.subheader("Статистика сервиса")
@@ -601,7 +594,7 @@ with tab_hist:
                        "на них стоит обратить внимание при проектировании.")
 
 # ---------------------------------------------------------------- База норм
-with tab_kb:
+def page_kb():
     st.subheader("База знаний")
     st.write("Пункты норм, по которым работает ассистент. Статус показывает, сверен ли текст с официальной публикацией.")
     flt = st.text_input("Фильтр по тексту", "")
@@ -642,5 +635,64 @@ with tab_kb:
                         except ValueError as e:
                             st.error(str(e))
 
+# ---------------------------------------------------------------- Главная
+FEATURES = [
+    ("page_doc", "📄", "Разбор записки", "Загрузите пояснительную записку (PDF, DOCX, TXT) — ИИ сам найдёт этажность, "
+     "ширины коридоров, уклоны, площади помещений."),
+    ("page_check", "📐", "Проверка проекта", "Параметры сверяются с нормами РК. Индекс соответствия и схема здания "
+     "показывают, где именно проблемы."),
+    ("page_qa", "💬", "Вопрос по нормам", "Спросите своими словами — ассистент ответит только по базе норм РК "
+     "и покажет пункт, на который опирается."),
+    ("page_report", "📑", "Отчёт", "Готовый DOCX с таблицей замечаний, нормативными основаниями и рекомендациями."),
+    ("page_hist", "📈", "История и прогресс", "Каждая проверка сохраняется: видно, как от версии к версии "
+     "уменьшается число нарушений."),
+    ("page_kb", "📚", "База норм", "Пункты СП РК, техрегламента пожарной безопасности и санитарных правил "
+     "со статусом сверки."),
+]
+
+
+def page_home():
+    try:
+        n_checks = db.stats()["checks"] if db else None
+    except Exception:
+        n_checks = None
+    st.markdown(ui.hero(len(kb), len(kb.documents) or 4, "30+", n_checks), unsafe_allow_html=True)
+    a, b, _ = st.columns([1.2, 1, 2.2])
+    if a.button("Начать проверку →", type="primary", width="stretch"):
+        st.switch_page(PAGES["page_doc"])
+    if b.button("Попробовать на примере", width="stretch"):
+        ss["doc_text"] = EXAMPLE.read_text(encoding="utf-8")
+        st.switch_page(PAGES["page_doc"])
+
+    st.markdown("### Что умеет NormaCheck KZ")
+    for row in range(0, len(FEATURES), 3):
+        cols = st.columns(3)
+        for col, (key, icon, title, text) in zip(cols, FEATURES[row:row + 3]):
+            with col.container(key=f"nc_feature_{key}"):
+                st.markdown(ui.feature(icon, title, text), unsafe_allow_html=True)
+                st.page_link(PAGES[key], label="Открыть раздел →")
+
+    st.markdown("### Почему не обычный чат-бот")
+    a, b, c = st.columns(3)
+    a.markdown(ui.why("🇰🇿", "Только нормы РК", "Не подмешивает российские СП и не выдумывает пункты: "
+                      "ссылки без подтверждения в базе отсекаются."), unsafe_allow_html=True)
+    b.markdown(ui.why("🧮", "Числа считает код", "ИИ читает текст и объясняет, а сравнение с нормами делают "
+                      "правила Python — без арифметических ошибок."), unsafe_allow_html=True)
+    c.markdown(ui.why("🔁", "Помогает исправить", "Для каждого нарушения — как исправить, а история проверок "
+                      "показывает прогресс проекта."), unsafe_allow_html=True)
+
+
+PAGES = {
+    "page_home": st.Page(page_home, title="Главная", icon=":material/home:", url_path="home", default=True),
+    "page_doc": st.Page(page_doc, title="Разбор записки", icon=":material/description:", url_path="zapiska"),
+    "page_check": st.Page(page_check, title="Проверка", icon=":material/fact_check:", url_path="proverka"),
+    "page_qa": st.Page(page_qa, title="Вопросы по нормам", icon=":material/forum:", url_path="voprosy"),
+    "page_report": st.Page(page_report, title="Отчёт", icon=":material/download:", url_path="otchet"),
+    "page_hist": st.Page(page_hist, title="История", icon=":material/monitoring:", url_path="istoriya"),
+    "page_kb": st.Page(page_kb, title="База норм", icon=":material/menu_book:", url_path="normy"),
+}
+st.navigation(list(PAGES.values()), position="top").run()
+
 if db:
-    db_slot.caption(f"🗄️ База данных: {db.kind} · проверок сохранено: {db.stats()['checks']}")
+    db_slot.markdown(ui.status_line(True, f"База данных: {db.kind} · проверок: {db.stats()['checks']}"),
+                     unsafe_allow_html=True)
