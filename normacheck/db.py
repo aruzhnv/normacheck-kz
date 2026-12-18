@@ -15,14 +15,18 @@
 """
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import os
+import re
+import secrets
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 
 from sqlalchemy import (Column, DateTime, Float, ForeignKey, Integer, MetaData, String, Table, Text,
-                        create_engine, delete, func, insert, select)
+                        create_engine, delete, func, insert, inspect, select, text)
 from sqlalchemy.engine import Engine
 
 from .rules import Finding, ProjectParams, VIOLATION, WARNING, OK
@@ -51,9 +55,20 @@ documents_t = Table(
     Column("url", Text),
 )
 
+users_t = Table(
+    "users", metadata,
+    Column("id", Integer, primary_key=True, autoincrement=True),
+    Column("username", String(32), nullable=False, unique=True),
+    Column("display_name", String(64)),
+    Column("password_hash", String(128), nullable=False),   # PBKDF2-SHA256, пароль в открытом виде не хранится
+    Column("salt", String(64), nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+)
+
 checks_t = Table(
     "checks", metadata,
     Column("id", Integer, primary_key=True, autoincrement=True),
+    Column("user_id", Integer, nullable=True, index=True),   # владелец проверки; пусто — гостевая проверка
     Column("created_at", DateTime(timezone=True), nullable=False),
     Column("project", String(255), nullable=False, index=True),
     Column("params", Text, nullable=False),          # JSON параметров проекта
@@ -86,6 +101,12 @@ questions_t = Table(
     Column("question", Text, nullable=False),
     Column("answer", Text),
     Column("sources", Text),                         # JSON-список id норм
+)
+
+meta_t = Table(
+    "meta", metadata,
+    Column("key", String(64), primary_key=True),
+    Column("value", Text),
 )
 
 feedback_t = Table(
@@ -126,6 +147,14 @@ class Database:
         connect_args = {"connect_timeout": 10, "sslmode": "require"} if url.startswith("postgresql") else {}
         self.engine: Engine = create_engine(url, pool_pre_ping=True, future=True, connect_args=connect_args)
         metadata.create_all(self.engine)
+        self._migrate()
+
+    def _migrate(self) -> None:
+        """Обновить структуру базы, созданной прежней версией (новые столбцы не добавляются через create_all)."""
+        cols = {c["name"] for c in inspect(self.engine).get_columns("checks")}
+        if "user_id" not in cols:
+            with self.engine.begin() as con:
+                con.execute(text("ALTER TABLE checks ADD COLUMN user_id INTEGER"))
 
     # ------------------------------------------------------------ подключение
     @classmethod
@@ -150,6 +179,42 @@ class Database:
             con.execute(insert(norms_t), rows)
             return len(rows)
 
+    def sync_norms(self, json_path: Path) -> int:
+        """Если версия norms.json новее записанной в базе — обновить пункты из файла.
+
+        Пункты с теми же id обновляются (текст, статус, пункт, документ), новые добавляются;
+        нормы, добавленные вручную через сайт, не трогаются. Возвращает число обновлённых/добавленных пунктов.
+        """
+        raw = json.loads(Path(json_path).read_text(encoding="utf-8"))
+        version = str(raw.get("meta", {}).get("version", ""))
+        with self.engine.begin() as con:
+            row = con.execute(select(meta_t.c.value).where(meta_t.c.key == "norms_version")).first()
+            if row is not None and row.value == version:
+                return 0
+            existing_docs = {r.code for r in con.execute(select(documents_t.c.code))}
+            for d in raw.get("documents", []):
+                vals = {"title": d.get("title"), "url": d.get("url")}
+                if d["code"] in existing_docs:
+                    con.execute(documents_t.update().where(documents_t.c.code == d["code"]).values(**vals))
+                else:
+                    con.execute(insert(documents_t).values(code=d["code"], **vals))
+            existing = {r.id for r in con.execute(select(norms_t.c.id))}
+            n = 0
+            for x in raw["norms"]:
+                vals = {"doc": x["doc"], "clause": x["clause"], "topic": x["topic"], "text": x["text"],
+                        "keywords": json.dumps(x.get("keywords", []), ensure_ascii=False),
+                        "status": x.get("status", "to_verify")}
+                if x["id"] in existing:
+                    con.execute(norms_t.update().where(norms_t.c.id == x["id"]).values(**vals))
+                else:
+                    con.execute(insert(norms_t).values(id=x["id"], added_at=_now(), **vals))
+                n += 1
+            if row is None:
+                con.execute(insert(meta_t).values(key="norms_version", value=version))
+            else:
+                con.execute(meta_t.update().where(meta_t.c.key == "norms_version").values(value=version))
+        return n
+
     def load_kb_raw(self) -> dict:
         """Нормы в том же формате, что и norms.json, — для KnowledgeBase."""
         with self.engine.connect() as con:
@@ -170,14 +235,15 @@ class Database:
                 keywords=json.dumps(keywords, ensure_ascii=False), status=status, added_at=_now()))
 
     # ------------------------------------------------------------ проверки
-    def save_check(self, params: ProjectParams, findings: list[Finding], conclusion: str = "") -> int:
+    def save_check(self, params: ProjectParams, findings: list[Finding], conclusion: str = "",
+                   user_id: int | None = None) -> int:
         total = len(findings)
         v = sum(1 for f in findings if f.status == VIOLATION)
         w = sum(1 for f in findings if f.status == WARNING)
         ok = sum(1 for f in findings if f.status == OK)
         with self.engine.begin() as con:
             check_id = con.execute(insert(checks_t).values(
-                created_at=_now(), project=(params.name or "Проект").strip(),
+                created_at=_now(), project=(params.name or "Проект").strip(), user_id=user_id,
                 params=json.dumps(params.to_dict(), ensure_ascii=False),
                 total=total, violations=v, warnings=w, ok=ok,
                 score=compliance_score(total, v, w), conclusion=conclusion or "",
@@ -194,17 +260,24 @@ class Database:
         with self.engine.begin() as con:
             con.execute(checks_t.update().where(checks_t.c.id == check_id).values(conclusion=conclusion))
 
-    def projects(self) -> list[dict]:
+    @staticmethod
+    def _owner(user_id: int | None):
+        """Свои проверки для вошедшего пользователя, гостевые — для гостя."""
+        return checks_t.c.user_id == user_id if user_id is not None else checks_t.c.user_id.is_(None)
+
+    def projects(self, user_id: int | None = None) -> list[dict]:
         """Проекты с числом проверок и датой последней — для выпадающего списка."""
         q = (select(checks_t.c.project, func.count().label("n"), func.max(checks_t.c.created_at).label("last"))
+             .where(self._owner(user_id))
              .group_by(checks_t.c.project).order_by(func.max(checks_t.c.created_at).desc()))
         with self.engine.connect() as con:
             return [dict(r._mapping) for r in con.execute(q)]
 
-    def checks_of(self, project: str) -> list[dict]:
+    def checks_of(self, project: str, user_id: int | None = None) -> list[dict]:
         q = (select(checks_t.c.id, checks_t.c.created_at, checks_t.c.total, checks_t.c.violations,
                     checks_t.c.warnings, checks_t.c.ok, checks_t.c.score)
-             .where(checks_t.c.project == project).order_by(checks_t.c.created_at, checks_t.c.id))
+             .where(checks_t.c.project == project, self._owner(user_id))
+             .order_by(checks_t.c.created_at, checks_t.c.id))
         with self.engine.connect() as con:
             return [dict(r._mapping) for r in con.execute(q)]
 
@@ -240,6 +313,55 @@ class Database:
             "new": [f for rid, f in new_bad.items() if rid not in old_bad],
             "left": [f for rid, f in new_bad.items() if rid in old_bad],
         }
+
+    # ------------------------------------------------------------ пользователи
+    USERNAME_RE = re.compile(r"^[a-z0-9_.-]{3,32}$")
+    ITERATIONS = 260_000
+
+    @classmethod
+    def _hash(cls, password: str, salt: str) -> str:
+        return hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), bytes.fromhex(salt), cls.ITERATIONS).hex()
+
+    def register(self, username: str, password: str, display_name: str = "") -> dict:
+        """Новый пользователь. ValueError с причиной, если логин занят или данные не подходят."""
+        username = (username or "").strip().lower()
+        if not self.USERNAME_RE.match(username):
+            raise ValueError("bad_username")
+        if len(password or "") < 6:
+            raise ValueError("short_password")
+        salt = secrets.token_hex(16)
+        with self.engine.begin() as con:
+            if con.execute(select(users_t.c.id).where(users_t.c.username == username)).first():
+                raise ValueError("taken")
+            uid = con.execute(insert(users_t).values(
+                username=username, display_name=(display_name or "").strip()[:64] or username,
+                password_hash=self._hash(password, salt), salt=salt, created_at=_now())).inserted_primary_key[0]
+        return {"id": int(uid), "username": username, "display_name": (display_name or "").strip()[:64] or username}
+
+    def login(self, username: str, password: str) -> dict | None:
+        username = (username or "").strip().lower()
+        with self.engine.connect() as con:
+            row = con.execute(select(users_t).where(users_t.c.username == username)).first()
+        if row is None:
+            self._hash(password or "", secrets.token_hex(16))  # одинаковое время ответа для несуществующего логина
+            return None
+        if not hmac.compare_digest(self._hash(password or "", row.salt), row.password_hash):
+            return None
+        return {"id": int(row.id), "username": row.username, "display_name": row.display_name or row.username}
+
+    def ensure_user(self, username: str, password: str, display_name: str = "") -> None:
+        """Создать пользователя, если его ещё нет (демо-аккаунт для комиссии)."""
+        try:
+            self.register(username, password, display_name)
+        except ValueError:
+            pass
+
+    def user_stats(self, user_id: int) -> dict:
+        with self.engine.connect() as con:
+            n = con.execute(select(func.count()).select_from(checks_t).where(checks_t.c.user_id == user_id)).scalar_one()
+            p = con.execute(select(func.count(func.distinct(checks_t.c.project)))
+                            .where(checks_t.c.user_id == user_id)).scalar_one()
+        return {"checks": n, "projects": p}
 
     # ------------------------------------------------------------ вопросы и оценки
     def log_question(self, question: str, answer: str, sources: list[str]) -> None:
