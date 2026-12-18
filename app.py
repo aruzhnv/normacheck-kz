@@ -26,7 +26,16 @@ from normacheck.rules import (OK, ROOM_TYPES, SUBREGIONS, VIOLATION, ProjectPara
 
 ROOT = Path(__file__).parent
 EXAMPLE = ROOT / "data" / "examples" / "poyasnitelnaya_zapiska.txt"
-PLAN_EXAMPLE = ROOT / "data" / "examples" / "plan_example.png"
+EXAMPLES_DIR = ROOT / "data" / "examples"
+
+
+def plan_example() -> Path | None:
+    """Учебный чертёж: plan_example.png или любая картинка в data/examples (имя файла могло измениться при загрузке)."""
+    main = EXAMPLES_DIR / "plan_example.png"
+    if main.exists():
+        return main
+    pics = sorted(f for f in EXAMPLES_DIR.glob("*") if f.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp", ".pdf"})
+    return pics[0] if pics else None
 
 KZ_TZ = timezone(timedelta(hours=5))  # единое время Казахстана, UTC+5
 
@@ -236,8 +245,12 @@ def render_drawing() -> None:
         st.write("")
         st.write("")
         if st.button(_("Загрузить пример чертежа"), width="stretch"):
-            ss["drawing"] = ("plan_example.png", PLAN_EXAMPLE.read_bytes())
-            ss.pop("drawing_result", None)
+            ex = plan_example()
+            if ex is None:
+                st.warning(_("Файл примера чертежа не найден в data/examples."))
+            else:
+                ss["drawing"] = (ex.name, ex.read_bytes())
+                ss.pop("drawing_result", None)
     if up is not None and (ss.get("drawing") or ("",))[0] != up.name:
         ss["drawing"] = (up.name, up.getvalue())
         ss.pop("drawing_result", None)
